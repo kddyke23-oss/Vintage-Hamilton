@@ -315,6 +315,20 @@ export default function PickleballCourt() {
       {/* Schedule — any 30-minute mark is a valid start time for a 1.5-hour
           booking; a candidate is blocked if that window would overlap any
           active reservation for the day, not just an exact-slot match. */}
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-brand-600">
+        <span className="flex items-center gap-2">
+          <span className="inline-block w-5 h-5 rounded bg-brand-100 border border-brand-200" />
+          Blue = reserved
+        </span>
+        <span className="flex items-center gap-2">
+          <span
+            className="inline-block w-5 h-5 rounded border border-brand-200 bg-white"
+            style={{ backgroundImage: 'repeating-linear-gradient(45deg, transparent 0 3px, rgba(79,127,175,0.35) 3px 5px)' }}
+          />
+          Hash marks = full 1.5-hour window not available because of an overlapping reservation
+        </span>
+      </div>
+
       <div className="space-y-4">
         {BOOKING_DATES.map(date => {
           const dayReservations = reservationsByDate[date] || []
@@ -347,14 +361,27 @@ export default function PickleballCourt() {
                   const isMine = conflict.reserved_by === user.id
                   const isExactMatch = timeToMinutes(conflict.start_time.slice(0, 5)) === startMin
 
+                  // Overlapping window (not the booking itself): hashed, with no
+                  // name or "Yours", so it isn't mistaken for a booking.
+                  if (!isExactMatch) {
+                    return (
+                      <div
+                        key={startMin}
+                        title="Full 1.5-hour window not available — overlaps an existing reservation"
+                        style={{
+                          backgroundImage: 'repeating-linear-gradient(45deg, transparent 0 4px, rgba(79,127,175,0.35) 4px 6px)',
+                        }}
+                        className="rounded-lg py-2 text-xs font-medium text-center text-brand-400 border border-brand-200 bg-white cursor-not-allowed"
+                      >
+                        {label}
+                      </div>
+                    )
+                  }
+
                   return (
                     <div
                       key={startMin}
-                      title={
-                        isExactMatch
-                          ? (isMine ? 'Your reservation' : `Booked by ${conflict.bookedByName}`)
-                          : 'Overlaps an existing reservation'
-                      }
+                      title={isMine ? 'Your reservation' : `Booked by ${conflict.bookedByName}`}
                       className={`rounded-lg py-2 text-xs font-medium text-center ${
                         isMine
                           ? 'bg-gold-100 text-brand-800 border border-gold-300'
@@ -362,11 +389,9 @@ export default function PickleballCourt() {
                       }`}
                     >
                       {label}
-                      {isExactMatch && (
-                        <div className="text-[10px] mt-0.5 truncate px-1">
-                          {isMine ? 'Yours' : conflict.bookedByName}
-                        </div>
-                      )}
+                      <div className="text-[10px] mt-0.5 truncate px-1">
+                        {isMine ? 'Yours' : conflict.bookedByName}
+                      </div>
                     </div>
                   )
                 })}
