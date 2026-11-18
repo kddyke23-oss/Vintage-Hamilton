@@ -473,7 +473,7 @@ function PostModal({ post, user, residentId, isBlogAdmin, reactions, onReact, on
               <svg className="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
               </svg>
-              More information
+              <span className="break-all">{post.external_link_text || post.external_url}</span>
             </a>
           )}
 
@@ -694,6 +694,7 @@ function AddPostModal({ user, onClose, onSaved, toast, editPost = null }) {
   const bodyRef = useRef(null)
   const [linkedEventId, setLinkedEventId] = useState(editPost?.calendar_event_id ? String(editPost.calendar_event_id) : '')
   const [externalUrl, setExternalUrl] = useState(editPost?.external_url || '')
+  const [externalLinkText, setExternalLinkText] = useState(editPost?.external_link_text || '')
   const [events, setEvents] = useState([])
   const [saving, setSaving] = useState(false)
 
@@ -764,6 +765,7 @@ function AddPostModal({ user, onClose, onSaved, toast, editPost = null }) {
           title: title.trim(), body: body.trim(), photo_url,
           calendar_event_id: linkedEventId ? parseInt(linkedEventId) : null,
           external_url,
+          external_link_text: external_url ? (externalLinkText.trim() || null) : null,
           comments_enabled: commentsEnabled,
         })
         .eq('id', editPost.id)
@@ -785,6 +787,7 @@ function AddPostModal({ user, onClose, onSaved, toast, editPost = null }) {
         calendar_event_id: linkedEventId ? parseInt(linkedEventId) : null,
         photo_url,
         external_url,
+        external_link_text: external_url ? (externalLinkText.trim() || null) : null,
         comments_enabled: commentsEnabled,
       }
       const { data: created, error } = await supabase.from('blog_posts').insert(payload).select('id').single()
@@ -868,6 +871,21 @@ function AddPostModal({ user, onClose, onSaved, toast, editPost = null }) {
               placeholder="https://example.com"
             />
             <p className="text-xs text-gray-400 mt-1">Link to an external website, ticketing page, or more info</p>
+            {externalUrl.trim() && (
+              <div className="mt-3">
+                <label className="block text-sm font-medium text-gray-700 mb-1">
+                  Link Text <span className="text-gray-400 font-normal">(optional)</span>
+                </label>
+                <input
+                  className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-300"
+                  value={externalLinkText}
+                  onChange={e => setExternalLinkText(e.target.value)}
+                  maxLength={100}
+                  placeholder="e.g. Pay via Venmo"
+                />
+                <p className="text-xs text-gray-400 mt-1">What the link should say. If left blank, the web address is shown.</p>
+              </div>
+            )}
           </div>
 
           {/* Poll */}
@@ -1000,7 +1018,7 @@ export default function CommunityBlog() {
     const { data, error } = await supabase
       .from('blog_posts')
       .select(`
-        id, title, body, photo_url, external_url, created_by, created_at, locked, removed, comments_enabled,
+        id, title, body, photo_url, external_url, external_link_text, created_by, created_at, locked, removed, comments_enabled,
         calendar_event_id,
         calendar_events ( id, title, event_date )
       `)
