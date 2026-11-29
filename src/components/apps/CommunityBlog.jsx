@@ -6,6 +6,7 @@ import { useAuth } from '@/context/AuthContext'
 import { useToast } from '@/components/ui/Toast'
 import { useImageUpload } from '@/hooks/useImageUpload'
 import { formatUserText } from '@/lib/richText'
+import { groupThreads } from '@/lib/commentThreads'
 import { FormattingToolbar } from '@/components/ui/FormattingToolbar'
 import BlogPoll, { PollEditor, emptyPollDraft, validatePollDraft, createPoll } from './BlogPoll'
 
@@ -252,6 +253,8 @@ function PostModal({ post, user, residentId, isBlogAdmin, reactions, onReact, on
   const [commentPhotoPreview, setCommentPhotoPreview] = useState(null)
   const commentPhotoRef = useRef(null)
   const newCommentRef = useRef(null)
+  // Reply target: { rootId (top-level comment the thread hangs from), targetId (comment actually replied to), name }
+  const [replyTo, setReplyTo] = useState(null)
   const { uploading: commentPhotoUploading, error: commentPhotoError, uploadImage: uploadCommentPhoto } = useImageUpload({
     bucket: 'blog-comments',
     maxDimension: 1200,
@@ -261,7 +264,7 @@ function PostModal({ post, user, residentId, isBlogAdmin, reactions, onReact, on
     setLoadingComments(true)
     const { data, error } = await supabase
       .from('blog_comments')
-      .select('id, body, photo_url, created_by, created_at, removed')
+      .select('id, body, photo_url, created_by, created_at, removed, parent_comment_id')
       .eq('post_id', post.id)
       .eq('removed', false)
       .order('created_at', { ascending: true })
@@ -290,6 +293,19 @@ function PostModal({ post, user, residentId, isBlogAdmin, reactions, onReact, on
 
   useEffect(() => { fetchComments() }, [fetchComments])
 
+  const threads = groupThreads(comments)
+
+  const startReply = (rootId, comment, isReply) => {
+    const name = comment.author_name || 'Resident'
+    setReplyTo({ rootId, targetId: comment.id, name })
+    // Replying to a reply: tag who it's aimed at, since it sits in the same thread
+    if (isReply) setNewComment(prev => (prev.trim() ? prev : `@${name} `))
+    setTimeout(() => {
+      const el = newCommentRef.current
+      if (el) { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); el.focus() }
+    }, 50)
+  }
+
   const handleAddComment = async () => {
     if (!newComment.trim() || !commentsEnabled) return
     setSubmitting(true)
@@ -302,12 +318,13 @@ function PostModal({ post, user, residentId, isBlogAdmin, reactions, onReact, on
 
     const { data: inserted, error } = await supabase
       .from('blog_comments')
-      .insert({ post_id: post.id, body: newComment.trim(), created_by: user.id, photo_url })
+      .insert({ post_id: post.id, body: newComment.trim(), created_by: user.id, photo_url, parent_comment_id: replyTo?.rootId ?? null, reply_to_comment_id: replyTo?.targetId ?? null })
       .select('id')
       .single()
     setSubmitting(false)
     if (error) { toast.error('Could not add comment.'); return }
     setNewComment('')
+    setReplyTo(null)
     setCommentPhotoFile(null)
     if (commentPhotoPreview) URL.revokeObjectURL(commentPhotoPreview)
     setCommentPhotoPreview(null)
@@ -502,7 +519,8 @@ function PostModal({ post, user, residentId, isBlogAdmin, reactions, onReact, on
             <p className="text-sm text-gray-400 italic mb-4">{commentsEnabled ? 'No comments yet — be the first!' : 'No comments were left on this post.'}</p>
           ) : (
             <div className="space-y-4 mb-4">
-              {comments.map(comment => {
+              {threads.map(thread => {
+ const renderOne = (comment, isReply = false) => {
                 const isOwnComment = comment.created_by === user.id
                 const canRemoveComment = isBlogAdmin || isOwnComment
                 return (
@@ -538,7 +556,12 @@ function PostModal({ post, user, residentId, isBlogAdmin, reactions, onReact, on
                           reactions={reactions}
                           onReact={onReact}
                         />
-                        {!isOwnComment && (
+                        {commentsEnabled && (
+  <button onClick={() => startReply(thread.id, comment, isReply)} className="text-xs text-gray-500 hover:text-blue-700 font-medium">
+    ↩ Reply
+  </button>
+)}
+{!isOwnComment && (
                           <button onClick={() => openReport('comment', comment.id)} className="text-xs text-gray-400 hover:text-gray-600">
                             🚩
                           </button>
@@ -552,6 +575,17 @@ function PostModal({ post, user, residentId, isBlogAdmin, reactions, onReact, on
                     </div>
                   </div>
                 )
+              }
+  return (
+    <div key={thread.id}>
+      {renderOne(thread, false)}
+      {thread.replies.length > 0 && (
+        <div className="ml-5 mt-2 pl-3 border-l-2 border-gray-200 space-y-3">
+          {thread.replies.map(r => renderOne(r, true))}
+        </div>
+      )}
+    </div>
+  )
               })}
             </div>
           )}
@@ -567,13 +601,19 @@ function PostModal({ post, user, residentId, isBlogAdmin, reactions, onReact, on
               {(post.author_name || 'Y')[0].toUpperCase()}
             </div>
             <div className="flex-1">
-              <FormattingToolbar textareaRef={newCommentRef} onChange={setNewComment} />
+              {replyTo && (
+  <div className="flex items-center justify-between text-xs text-blue-700 bg-blue-50 rounded-lg px-3 py-1.5 mb-1.5">
+    <span>↩ Replying to <strong>{replyTo.name}</strong></span>
+    <button type="button" onClick={() => setReplyTo(null)} className="underline">Cancel</button>
+  </div>
+)}
+<FormattingToolbar textareaRef={newCommentRef} onChange={setNewComment} />
               <textarea
                 ref={newCommentRef}
                 value={newComment}
                 onChange={e => setNewComment(e.target.value)}
                 onKeyDown={e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) handleAddComment() }}
-                placeholder="Add a comment…"
+                placeholder={replyTo ? `Reply to ${replyTo.name}…` : 'Add a comment…'}
                 aria-label="Add a comment"
                 rows={2}
                 className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm resize-none focus:outline-none focus:ring-2 focus:ring-blue-300"
@@ -767,6 +807,7 @@ function AddPostModal({ user, onClose, onSaved, toast, editPost = null }) {
           external_url,
           external_link_text: external_url ? (externalLinkText.trim() || null) : null,
           comments_enabled: commentsEnabled,
+          edited_at: new Date().toISOString(), // surfaces in the evening digest as an updated post
         })
         .eq('id', editPost.id)
       if (error) { setSaving(false); toast.error('Could not update post.'); return }

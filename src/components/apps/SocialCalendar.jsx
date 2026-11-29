@@ -6,6 +6,7 @@ import { useAuth } from '@/context/AuthContext'
 import { useToast } from '@/components/ui/Toast'
 import { useImageUpload } from '@/hooks/useImageUpload'
 import { formatUserText } from '@/lib/richText'
+import { groupThreads } from '@/lib/commentThreads'
 import { FormattingToolbar } from '@/components/ui/FormattingToolbar'
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
@@ -505,7 +506,7 @@ function EventModal({ categories, editEvent, onClose, onSaved, profile, isCalend
           return
         }
 
-        const { error: eventUpdateError } = await supabase.from('calendar_events').update(payload).eq('id', editEvent.id)
+        const { error: eventUpdateError } = await supabase.from('calendar_events').update({ ...payload, edited_at: new Date().toISOString() }).eq('id', editEvent.id)
         setSaving(false)
         if (eventUpdateError) { discardNewPhoto(); toast.error('Failed to save event'); return }
         cleanupOldPhoto()
@@ -526,7 +527,7 @@ function EventModal({ categories, editEvent, onClose, onSaved, profile, isCalend
       // becomes locked (see lockedMainClubhouse/lockedSideRoom) — it can
       // only be removed by cancelling the reservation and starting over.
       if (!isClubhouseReservationEdit && wantsAnyClubhouseResource) {
-        const { error: eventUpdateError } = await supabase.from('calendar_events').update(payload).eq('id', editEvent.id)
+        const { error: eventUpdateError } = await supabase.from('calendar_events').update({ ...payload, edited_at: new Date().toISOString() }).eq('id', editEvent.id)
         if (eventUpdateError) {
           setSaving(false); discardNewPhoto(); toast.error('Failed to save event'); return
         }
@@ -595,7 +596,7 @@ function EventModal({ categories, editEvent, onClose, onSaved, profile, isCalend
       if (isClubhouseReservationEdit && isMasked) {
         await supabase.from('clubhouse_reservations').update({ actual_title: form.title.trim() || null }).eq('id', existingReservation.id)
       }
-      const { error } = await supabase.from('calendar_events').update(payload).eq('id', editEvent.id)
+      const { error } = await supabase.from('calendar_events').update({ ...payload, edited_at: new Date().toISOString() }).eq('id', editEvent.id)
       setSaving(false)
       if (error) { discardNewPhoto(); toast.error('Failed to save event'); return }
       cleanupOldPhoto()
@@ -1423,6 +1424,8 @@ function EventDetailModal({ event, categories, currentUserId, isCalendarAdmin, i
   const [commentPhotoPreview, setCommentPhotoPreview] = useState(null)
   const commentPhotoRef = useRef(null)
   const newCommentRef = useRef(null)
+  // Reply target: { rootId (top-level comment the thread hangs from), targetId (comment actually replied to), name }
+  const [replyTo, setReplyTo] = useState(null)
   const { uploading: commentPhotoUploading, error: commentPhotoError, uploadImage: uploadCommentPhoto } = useImageUpload({
     bucket: 'calendar-comments',
     maxDimension: 1200,
@@ -1432,7 +1435,7 @@ function EventDetailModal({ event, categories, currentUserId, isCalendarAdmin, i
     setLoadingComments(true)
     const { data, error } = await supabase
       .from('calendar_comments')
-      .select('id, body, photo_url, created_by, created_at, removed')
+      .select('id, body, photo_url, created_by, created_at, removed, parent_comment_id')
       .eq('event_id', event.id)
       .eq('removed', false)
       .order('created_at', { ascending: true })
@@ -1460,6 +1463,19 @@ function EventDetailModal({ event, categories, currentUserId, isCalendarAdmin, i
 
   useEffect(() => { fetchComments() }, [fetchComments])
 
+  const threads = groupThreads(comments)
+
+  const startReply = (rootId, comment, isReply) => {
+    const name = comment.author_name || 'Resident'
+    setReplyTo({ rootId, targetId: comment.id, name })
+    // Replying to a reply: tag who it's aimed at, since it sits in the same thread
+    if (isReply) setNewComment(prev => (prev.trim() ? prev : `@${name} `))
+    setTimeout(() => {
+      const el = newCommentRef.current
+      if (el) { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); el.focus() }
+    }, 50)
+  }
+
   const handleAddComment = async () => {
     if (!newComment.trim() || !commentsEnabled) return
     setSubmittingComment(true)
@@ -1472,12 +1488,13 @@ function EventDetailModal({ event, categories, currentUserId, isCalendarAdmin, i
 
     const { data: inserted, error } = await supabase
       .from('calendar_comments')
-      .insert({ event_id: event.id, body: newComment.trim(), created_by: currentUserId, photo_url })
+      .insert({ event_id: event.id, body: newComment.trim(), created_by: currentUserId, photo_url, parent_comment_id: replyTo?.rootId ?? null, reply_to_comment_id: replyTo?.targetId ?? null })
       .select('id')
       .single()
     setSubmittingComment(false)
     if (error) { toast.error('Could not add comment.'); return }
     setNewComment('')
+    setReplyTo(null)
     setCommentPhotoFile(null)
     if (commentPhotoPreview) URL.revokeObjectURL(commentPhotoPreview)
     setCommentPhotoPreview(null)
@@ -1699,7 +1716,8 @@ function EventDetailModal({ event, categories, currentUserId, isCalendarAdmin, i
               <p className="text-xs text-brand-400 italic mb-3">{commentsEnabled ? 'No comments yet — ask a question or leave a note!' : 'No comments were left on this event.'}</p>
             ) : (
               <div className="space-y-3 mb-3">
-                {comments.map(comment => {
+                {threads.map(thread => {
+ const renderOne = (comment, isReply = false) => {
                   const isOwnComment = comment.created_by === currentUserId
                   const canRemoveComment = isCalendarAdmin || isOwnComment
                   return (
@@ -1722,7 +1740,12 @@ function EventDetailModal({ event, categories, currentUserId, isCalendarAdmin, i
                           )}
                         </div>
                         <div className="flex items-center gap-3 mt-1 pl-1">
-                          {!isOwnComment && (
+                          {commentsEnabled && (
+  <button onClick={() => startReply(thread.id, comment, isReply)} className="text-xs text-brand-500 hover:text-brand-700 font-medium">
+    ↩ Reply
+  </button>
+)}
+{!isOwnComment && (
                             <button onClick={() => openCommentReport(comment.id)} className="text-xs text-brand-400 hover:text-brand-600">
                               🚩 Report
                             </button>
@@ -1736,6 +1759,17 @@ function EventDetailModal({ event, categories, currentUserId, isCalendarAdmin, i
                       </div>
                     </div>
                   )
+                }
+  return (
+    <div key={thread.id}>
+      {renderOne(thread, false)}
+      {thread.replies.length > 0 && (
+        <div className="ml-5 mt-2 pl-3 border-l-2 border-brand-100 space-y-3">
+          {thread.replies.map(r => renderOne(r, true))}
+        </div>
+      )}
+    </div>
+  )
                 })}
               </div>
             )}
@@ -1748,12 +1782,18 @@ function EventDetailModal({ event, categories, currentUserId, isCalendarAdmin, i
             ) : (
             <div className="flex gap-2 items-start">
               <div className="flex-1">
-                <FormattingToolbar textareaRef={newCommentRef} onChange={setNewComment} />
+                {replyTo && (
+  <div className="flex items-center justify-between text-xs text-brand-700 bg-brand-50 rounded-lg px-3 py-1.5 mb-1.5">
+    <span>↩ Replying to <strong>{replyTo.name}</strong></span>
+    <button type="button" onClick={() => setReplyTo(null)} className="underline">Cancel</button>
+  </div>
+)}
+<FormattingToolbar textareaRef={newCommentRef} onChange={setNewComment} />
                 <textarea
                   ref={newCommentRef}
                   value={newComment}
                   onChange={e => setNewComment(e.target.value)}
-                  placeholder="Ask a question or leave a comment…"
+                  placeholder={replyTo ? `Reply to ${replyTo.name}…` : 'Ask a question or leave a comment…'}
                   rows={2}
                   className="w-full border border-brand-200 rounded-lg px-3 py-2 text-sm resize-none focus:outline-none focus:ring-2 focus:ring-brand-400"
                 />

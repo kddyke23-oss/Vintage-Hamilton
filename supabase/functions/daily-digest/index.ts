@@ -18,10 +18,55 @@ const FROM_EMAIL = "noreply@vintageathamilton.com";
 const DIGEST_SEGMENT_NAME = "Daily Digest Subscribers";
 
 // ── HTML digest email template ──────────────────────────────────────────────
+type UpdatedItem = { id: number; title: string; detail: string }
+
 function buildDigestEmail(
   blogPosts: { title: string; author: string }[],
-  calendarEvents: { title: string; start_date: string; location?: string; photo_url?: string | null }[]
+  calendarEvents: { title: string; start_date: string; location?: string; photo_url?: string | null }[],
+  updatedPosts: UpdatedItem[] = [],
+  updatedEvents: UpdatedItem[] = []
 ): string {
+  // "Updated" sections: items that already existed before today's window but
+  // were edited by their author since the last digest.
+  const updatedSection = (
+    items: UpdatedItem[],
+    heading: string,
+    linkBase: string,
+    accent: string
+  ) =>
+    items.length === 0
+      ? ""
+      : `
+        <tr>
+          <td style="padding:0 32px 24px;">
+            <p style="margin:0 0 12px;font-size:13px;color:#C9922A;font-weight:700;text-transform:uppercase;letter-spacing:1px;">
+              ${heading}
+            </p>
+            ${items
+              .map(
+                (i) => `
+              <div style="margin-bottom:12px;padding:12px 16px;background:#F9FAFB;border-radius:8px;border-left:3px solid ${accent};">
+                <a href="${SITE_URL}${linkBase}${i.id}" style="font-size:15px;font-weight:700;color:#1A3F5C;font-family:Georgia,serif;text-decoration:none;">${i.title}</a>
+                <div style="font-size:13px;color:#6b7280;margin-top:4px;">${i.detail}</div>
+              </div>`
+              )
+              .join("")}
+          </td>
+        </tr>`;
+
+  const updatedBlogSection = updatedSection(
+    updatedPosts,
+    `✏️ Updated Blog Post${updatedPosts.length > 1 ? "s" : ""}`,
+    "/apps/blog?openPost=",
+    "#2C5F8A"
+  );
+  const updatedCalSection = updatedSection(
+    updatedEvents,
+    `✏️ Updated Event${updatedEvents.length > 1 ? "s" : ""}`,
+    "/apps/calendar?openEvent=",
+    "#C9922A"
+  );
+
   const blogSection =
     blogPosts.length > 0
       ? `
@@ -119,6 +164,8 @@ function buildDigestEmail(
 
           ${blogSection}
           ${calSection}
+          ${updatedBlogSection}
+          ${updatedCalSection}
 
           <!-- Divider -->
           <tr>
@@ -363,6 +410,58 @@ async function runDigest(): Promise<void> {
       photo_url: e.photo_url,
     }));
 
+    // 2b. Items that existed before this window but were edited since the
+    //     last digest (blog_posts.edited_at / calendar_events.edited_at —
+    //     stamped by the front end on author/admin edits). Brand-new items are
+    //     excluded (created_at < since) because they're already listed above.
+    //     Never fatal: if the edited_at migration hasn't been run yet, log it
+    //     and send the digest without these sections.
+    const updatedPosts: UpdatedItem[] = [];
+    const updatedEvents: UpdatedItem[] = [];
+
+    const { data: editedPosts, error: editedPostsErr } = await supabase
+      .from("blog_posts")
+      .select("id, title, created_by, edited_at")
+      .gte("edited_at", since)
+      .lt("created_at", since)
+      .or("removed.is.null,removed.eq.false")
+      .order("edited_at", { ascending: true });
+    if (editedPostsErr) {
+      console.error("daily-digest: updated blog posts query failed (edited_at migration run?):", editedPostsErr);
+    } else if (editedPosts && editedPosts.length > 0) {
+      const ids = [...new Set(editedPosts.map((p) => p.created_by).filter(Boolean))];
+      const { data: editors } = await supabase.from("profiles").select("id, names, surname").in("id", ids);
+      const nameMap: Record<string, string> = {};
+      editors?.forEach((a) => { if (a.id) nameMap[a.id] = `${a.names} ${a.surname}`; });
+      editedPosts.forEach((p) =>
+        updatedPosts.push({
+          id: p.id,
+          title: p.title || "Blog Post",
+          detail: `by ${nameMap[p.created_by] || "A neighbor"} · updated`,
+        })
+      );
+    }
+
+    const { data: editedEvents, error: editedEventsErr } = await supabase
+      .from("calendar_events")
+      .select("id, title, event_date, location, edited_at")
+      .gte("edited_at", since)
+      .lt("created_at", since)
+      .gte("event_date", today)
+      .or("removed.is.null,removed.eq.false")
+      .order("event_date", { ascending: true });
+    if (editedEventsErr) {
+      console.error("daily-digest: updated events query failed (edited_at migration run?):", editedEventsErr);
+    } else {
+      (editedEvents || []).forEach((e) =>
+        updatedEvents.push({
+          id: e.id,
+          title: e.title || "Event",
+          detail: `${formatDate(e.event_date)}${e.location ? ` · ${e.location}` : ""} · updated`,
+        })
+      );
+    }
+
     // 3. Sync every active resident's email(s) into the Resend segment,
     //    regardless of today's content — this keeps Resend's subscription
     //    state converged with `notify_digest` even on quiet days, and is
@@ -403,7 +502,7 @@ async function runDigest(): Promise<void> {
         // 4. If nothing new, log a "skipped" row and stop (sync above still ran).
         //    Logging this (rather than just returning silently) means the
         //    Email Volume-style history stays honest about quiet days too.
-        if (blogPosts.length === 0 && calendarEvents.length === 0) {
+        if (blogPosts.length === 0 && calendarEvents.length === 0 && updatedPosts.length === 0 && updatedEvents.length === 0) {
           console.log("No new content today — skipping digest broadcast.");
           const { error: skipLogErr } = await supabase.from("digest_log").insert({
             blog_count: 0,
@@ -419,12 +518,22 @@ async function runDigest(): Promise<void> {
         //    Broadcasts run on Resend's separate Marketing quota, not the
         //    100/day Transactional cap — see the comment on
         //    DIGEST_SEGMENT_NAME above for why that matters here.
-        const html = buildDigestEmail(blogPosts, calendarEvents);
+        const html = buildDigestEmail(blogPosts, calendarEvents, updatedPosts, updatedEvents);
         const itemSummary = [
           blogPosts.length > 0 ? `${blogPosts.length} blog post${blogPosts.length > 1 ? "s" : ""}` : "",
           calendarEvents.length > 0 ? `${calendarEvents.length} new event${calendarEvents.length > 1 ? "s" : ""}` : "",
+          updatedPosts.length + updatedEvents.length > 0
+            ? `${updatedPosts.length + updatedEvents.length} update${updatedPosts.length + updatedEvents.length > 1 ? "s" : ""}`
+            : "",
         ].filter(Boolean).join(" & ");
-        const subject = `📬 Vintage @ Hamilton — ${itemSummary}`;
+        // Date in the subject keeps Gmail from threading tonight's digest
+        // into an older one that happened to have the same item counts.
+        const dateLabel = new Date().toLocaleDateString("en-US", {
+          timeZone: "America/New_York",
+          month: "short",
+          day: "numeric",
+        });
+        const subject = `📬 Vintage @ Hamilton — ${dateLabel} · ${itemSummary}`;
 
         const broadcastRes = await resendFetch("/broadcasts", RESEND_API_KEY, {
           method: "POST",
@@ -453,7 +562,7 @@ async function runDigest(): Promise<void> {
 
         console.log(
           `Daily digest broadcast sent (id ${broadcast.id}): ${optedInCount} subscribed recipients, ` +
-          `${syncFailures} sync failures. Content: ${blogPosts.length} blog posts, ${calendarEvents.length} events.`
+          `${syncFailures} sync failures. Content: ${blogPosts.length} blog posts, ${calendarEvents.length} events, ${updatedPosts.length} updated posts, ${updatedEvents.length} updated events.`
         );
       } catch (broadcastErr) {
         console.error("daily-digest broadcast error:", broadcastErr);

@@ -1,8 +1,9 @@
 // notify-comment
 // Called (fire-and-forget, authenticated) right after a new blog_comments or
 // calendar_comments row is inserted. Queues a notification for the ORIGINAL
-// post/event author (not the commenter) that a new comment is waiting for
-// them. Never queued when someone comments on their own post/event.
+// post/event author — and, for replies, the author of the comment replied to
+// plus the thread's starter — that something new is waiting for them. Never
+// queued for the commenter themselves; each person gets at most one item.
 //
 // As of the notification-queue rework, this no longer emails immediately —
 // it inserts into `pending_notifications`, which `send-daily-notifications`
@@ -29,17 +30,21 @@ function truncate(text: string, max: number): string {
   return clean.length > max ? clean.slice(0, max).trim() + '…' : clean
 }
 
+function esc(text: string): string {
+  return (text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}
+
 function buildCommentFragment(opts: {
   commenterName: string
-  parentLabel: string   // "Calendar Event" or "Blog Post"
+  actionText: string    // e.g. "commented on your blog post" / "replied to your comment"
   bodySnippet: string
 }): string {
-  const { commenterName, parentLabel, bodySnippet } = opts
+  const { commenterName, actionText, bodySnippet } = opts
   return `<p style="margin:0 0 6px;font-size:14px;color:#666;">
-      <strong>${commenterName}</strong> commented on your ${parentLabel.toLowerCase()}:
+      <strong>${esc(commenterName)}</strong> ${actionText}:
     </p>
     <p style="margin:0;padding:12px 14px;background:#F5F7FA;border-left:3px solid #C9922A;border-radius:4px;color:#444;font-size:14px;line-height:1.5;">
-      "${bodySnippet}"
+      "${esc(bodySnippet)}"
     </p>`
 }
 
@@ -71,7 +76,7 @@ Deno.serve(async (req) => {
     // 1. Load the comment (service role — bypasses RLS)
     const { data: comment, error: commentErr } = await supabaseAdmin
       .from(commentTable)
-      .select(`id, body, created_by, ${parentIdCol}`)
+      .select(`id, body, created_by, parent_comment_id, reply_to_comment_id, ${parentIdCol}`)
       .eq('id', commentId)
       .maybeSingle()
     if (commentErr) throw commentErr
@@ -88,54 +93,85 @@ Deno.serve(async (req) => {
     if (parentErr) throw parentErr
     if (!parent) throw new Error('Parent post/event not found')
 
-    // Never notify someone about their own comment on their own post/event
-    if (!parent.created_by || parent.created_by === comment.created_by) {
-      return new Response(JSON.stringify({ success: true, queued: 0, reason: 'own_content' }), {
+    // 3. Work out who to notify (never the commenter themselves), one reason
+    //    per person, strongest first:
+    //      reply   — you wrote the comment that was just replied to
+    //      thread  — you started the thread (root comment) that got a reply
+    //      owner   — it's your post/event
+    type Reason = 'reply' | 'thread' | 'owner'
+    const reasonByUser = new Map<string, Reason>()
+    const rank: Record<Reason, number> = { reply: 3, thread: 2, owner: 1 }
+    const addRecipient = (userId: string | null | undefined, reason: Reason) => {
+      if (!userId || userId === comment.created_by) return
+      const existing = reasonByUser.get(userId)
+      if (!existing || rank[reason] > rank[existing]) reasonByUser.set(userId, reason)
+    }
+
+    if (comment.parent_comment_id) {
+      // The comment actually answered (may itself be a reply) and the thread root
+      const lookupIds = [comment.reply_to_comment_id, comment.parent_comment_id].filter(Boolean)
+      const { data: related, error: relErr } = await supabaseAdmin
+        .from(commentTable)
+        .select('id, created_by')
+        .in('id', lookupIds)
+      if (relErr) throw relErr
+      const authorOf = (id: unknown) => related?.find((r) => r.id === id)?.created_by
+      // Replying straight to the root (no reply_to recorded) counts as replying to it
+      addRecipient(authorOf(comment.reply_to_comment_id ?? comment.parent_comment_id), 'reply')
+      addRecipient(authorOf(comment.parent_comment_id), 'thread')
+    }
+    addRecipient(parent.created_by, 'owner')
+
+    if (reasonByUser.size === 0) {
+      return new Response(JSON.stringify({ success: true, queued: 0, reason: 'nobody_to_notify' }), {
         headers: { ...corsHeaders, 'Content-Type': 'application/json' }
       })
     }
 
-    // 3. Load commenter's display name + owner's email(s)
+    // 4. Load commenter's display name + recipients' emails
     const { data: profiles, error: profErr } = await supabaseAdmin
       .from('profiles')
       .select('id, names, surname, emails')
-      .in('id', [comment.created_by, parent.created_by])
+      .in('id', [comment.created_by, ...reasonByUser.keys()])
     if (profErr) throw profErr
 
     const commenterProfile = profiles?.find(p => p.id === comment.created_by)
-    const ownerProfile = profiles?.find(p => p.id === parent.created_by)
-
     const commenterName = commenterProfile
       ? `${commenterProfile.names ?? ''} ${commenterProfile.surname ?? ''}`.trim() || 'A neighbour'
       : 'A neighbour'
 
-    const ownerEmails: string[] = ownerProfile?.emails || []
-    if (ownerEmails.length === 0) {
-      console.log('No email found for post/event owner, skipping notification')
-      return new Response(JSON.stringify({ success: true, queued: 0, reason: 'no_owner_email' }), {
+    const noun = isBlog ? 'post' : 'event'
+    const title = parent.title || '(untitled)'
+    const linkUrl = `${SITE_URL}${linkPath}${parentId}`
+    const snippet = truncate(comment.body, 200)
+
+    const copy: Record<Reason, { subject: string; action: string }> = {
+      reply:  { subject: `${commenterName} replied to your comment — ${title}`, action: `replied to your comment on the ${noun} "${esc(title)}"` },
+      thread: { subject: `New reply in your comment thread — ${title}`,         action: `replied in a comment thread you started on the ${noun} "${esc(title)}"` },
+      owner:  { subject: `New comment on your ${noun} — ${title}`,              action: `commented on your ${parentLabel.toLowerCase()}` },
+    }
+
+    const items = []
+    for (const [userId, reason] of reasonByUser) {
+      const emails: string[] = profiles?.find(p => p.id === userId)?.emails || []
+      for (const email of emails) {
+        items.push({
+          recipientEmail: email,
+          category: 'comment' as const,
+          subjectLine: copy[reason].subject,
+          bodyHtml: buildCommentFragment({ commenterName, actionText: copy[reason].action, bodySnippet: snippet }),
+          linkUrl,
+        })
+      }
+    }
+    if (items.length === 0) {
+      console.log('No emails found for recipients, skipping notification')
+      return new Response(JSON.stringify({ success: true, queued: 0, reason: 'no_recipient_email' }), {
         headers: { ...corsHeaders, 'Content-Type': 'application/json' }
       })
     }
 
-    // 4. Queue one item per owner email
-    const subjectLine = `New comment on your ${isBlog ? 'post' : 'event'} — ${parent.title || '(untitled)'}`
-    const bodyHtml = buildCommentFragment({
-      commenterName,
-      parentLabel,
-      bodySnippet: truncate(comment.body, 200),
-    })
-    const linkUrl = `${SITE_URL}${linkPath}${parentId}`
-
-    const { inserted } = await enqueueNotifications(
-      supabaseAdmin,
-      ownerEmails.map((email) => ({
-        recipientEmail: email,
-        category: 'comment' as const,
-        subjectLine,
-        bodyHtml,
-        linkUrl,
-      }))
-    )
+    const { inserted } = await enqueueNotifications(supabaseAdmin, items)
 
     return new Response(JSON.stringify({ success: true, queued: inserted }), {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' }
