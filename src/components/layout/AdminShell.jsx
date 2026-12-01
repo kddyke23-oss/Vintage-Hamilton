@@ -19,6 +19,9 @@ export default function AdminShell({ children }) {
             <Link to="/admin" className="font-display text-xl font-semibold text-white">
               Vintage <span className="text-gold-400">@</span> Hamilton
             </Link>
+            <span className="hidden sm:inline text-xs text-white/60" title="Portal version (build time)">
+              {import.meta.env.VITE_APP_VERSION}
+            </span>
             <span className="bg-gold-500 text-brand-900 text-xs font-bold px-2 py-0.5 rounded-full">
               ADMIN
             </span>

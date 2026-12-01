@@ -81,21 +81,28 @@ async function fetchPollSummaries(postIds) {
 
 // ─── ReactionBar ────────────────────────────────────────────────────────────
 
-function ReactionBar({ targetType, targetId, residentId, reactions, onReact }) {
+function ReactionBar({ targetType, targetId, residentId, reactions, onReact, reactorNames }) {
   const likes = reactions.filter(r => r.target_type === targetType && r.target_id === targetId && r.reaction_type === 'like')
   const hearts = reactions.filter(r => r.target_type === targetType && r.target_id === targetId && r.reaction_type === 'heart')
   const myLike = likes.find(r => r.resident_id === residentId)
   const myHeart = hearts.find(r => r.resident_id === residentId)
+  // Admin-only hover text listing who reacted (reactorNames is null for non-admins)
+  const namesTitle = (list) => {
+    if (!reactorNames || list.length === 0) return undefined
+    return list.map(r => reactorNames[r.resident_id] || 'Unknown resident').sort().join('\n')
+  }
 
   return (
     <div className="flex items-center gap-3">
       <button
+        title={namesTitle(likes)}
         onClick={() => onReact(targetType, targetId, 'like', !!myLike)}
         className={`flex items-center gap-1 text-sm px-2 py-1 rounded-full transition-colors ${myLike ? 'bg-blue-100 text-blue-700 font-semibold' : 'text-gray-500 hover:bg-gray-100'}`}
       >
         👍 <span>{likes.length || ''}</span>
       </button>
       <button
+        title={namesTitle(hearts)}
         onClick={() => onReact(targetType, targetId, 'heart', !!myHeart)}
         className={`flex items-center gap-1 text-sm px-2 py-1 rounded-full transition-colors ${myHeart ? 'bg-red-100 text-red-700 font-semibold' : 'text-gray-500 hover:bg-gray-100'}`}
       >
@@ -107,7 +114,7 @@ function ReactionBar({ targetType, targetId, residentId, reactions, onReact }) {
 
 // ─── PostCard (list view) ────────────────────────────────────────────────────
 
-function PostCard({ post, residentId, reactions, onReact, onOpen, isBlogAdmin, onRemove, onEdit, isOwnPost, onNavigateToEvent }) {
+function PostCard({ post, residentId, reactions, reactorNames, onReact, onOpen, isBlogAdmin, onRemove, onEdit, isOwnPost, onNavigateToEvent }) {
   const commentCount = post.comment_count || 0
   const commentsOff = post.comments_enabled === false
   const likeCount = reactions.filter(r => r.target_type === 'post' && r.target_id === post.id && r.reaction_type === 'like').length
@@ -226,6 +233,7 @@ function PostCard({ post, residentId, reactions, onReact, onOpen, isBlogAdmin, o
             targetId={post.id}
             residentId={residentId}
             reactions={reactions}
+            reactorNames={reactorNames}
             onReact={onReact}
           />
         </div>
@@ -236,7 +244,7 @@ function PostCard({ post, residentId, reactions, onReact, onOpen, isBlogAdmin, o
 
 // ─── PostModal (detail view) ─────────────────────────────────────────────────
 
-function PostModal({ post, user, residentId, isBlogAdmin, reactions, onReact, onClose, onPostRemoved, onNavigateToEvent, onEdit, onCommentsToggled, toast }) {
+function PostModal({ post, user, residentId, isBlogAdmin, reactions, reactorNames, onReact, onClose, onPostRemoved, onNavigateToEvent, onEdit, onCommentsToggled, toast }) {
   const [comments, setComments] = useState([])
   const [newComment, setNewComment] = useState('')
   const [loadingComments, setLoadingComments] = useState(true)
@@ -502,6 +510,7 @@ function PostModal({ post, user, residentId, isBlogAdmin, reactions, onReact, on
               targetId={post.id}
               residentId={residentId}
               reactions={reactions}
+              reactorNames={reactorNames}
               onReact={onReact}
             />
           </div>
@@ -554,6 +563,7 @@ function PostModal({ post, user, residentId, isBlogAdmin, reactions, onReact, on
                           targetId={comment.id}
                           residentId={residentId}
                           reactions={reactions}
+                          reactorNames={reactorNames}
                           onReact={onReact}
                         />
                         {commentsEnabled && (
@@ -995,12 +1005,13 @@ function AddPostModal({ user, onClose, onSaved, toast, editPost = null }) {
 // ─── Main Component ──────────────────────────────────────────────────────────
 
 export default function CommunityBlog() {
-  const { user, profile } = useAuth()
+  const { user, profile, isAdmin: isSuperAdmin } = useAuth()
   const toast = useToast()
   const navigate = useNavigate()
 
   const [posts, setPosts] = useState([])
   const [reactions, setReactions] = useState([])
+  const [reactorNames, setReactorNames] = useState(null) // admin-only: resident_id -> name
   const [residentId, setResidentId] = useState(null)
   const [isBlogAdmin, setIsBlogAdmin] = useState(false)
   const [loading, setLoading] = useState(true)
@@ -1045,13 +1056,13 @@ export default function CommunityBlog() {
         .select('app_id, role')
         .eq('user_id', user.id)
       if (access) {
-        const isAdmin = access.some(a => a.app_id === 'admin') ||
+        const isAdmin = isSuperAdmin || access.some(a => a.app_id === 'admin') ||
           access.some(a => a.app_id === 'blog' && a.role === 'admin')
         setIsBlogAdmin(isAdmin)
       }
     }
     loadMeta()
-  }, [user])
+  }, [user, isSuperAdmin])
 
   // ── Fetch posts ───────────────────────────────────────────────────────────
   const fetchPosts = useCallback(async () => {
@@ -1126,6 +1137,27 @@ export default function CommunityBlog() {
     fetchPosts()
     fetchReactions()
   }, [fetchPosts, fetchReactions])
+
+  // ── Admin-only: map resident_id -> name for the reaction hover text ───────
+  useEffect(() => {
+    if (!isBlogAdmin) { setReactorNames(null); return }
+    let cancelled = false
+    ;(async () => {
+      const { data } = await supabase
+        .from('profiles')
+        .select('resident_id, names, surname')
+        .not('resident_id', 'is', null)
+      if (cancelled || !data) return
+      const map = {}
+      data.forEach(p => {
+        const first = p.names?.split(' ')[0] || ''
+        const name = `${first} ${p.surname || ''}`.trim()
+        if (name) map[p.resident_id] = name
+      })
+      setReactorNames(map)
+    })()
+    return () => { cancelled = true }
+  }, [isBlogAdmin])
 
   // ── React handler ─────────────────────────────────────────────────────────
   const handleReact = async (targetType, targetId, reactionType, alreadyReacted) => {
@@ -1237,6 +1269,7 @@ export default function CommunityBlog() {
                 post={post}
                 residentId={residentId}
                 reactions={reactions}
+                reactorNames={reactorNames}
                 onReact={handleReact}
                 onOpen={setSelectedPost}
                 isBlogAdmin={isBlogAdmin}
@@ -1258,6 +1291,7 @@ export default function CommunityBlog() {
           residentId={residentId}
           isBlogAdmin={isBlogAdmin}
           reactions={reactions}
+          reactorNames={reactorNames}
           onReact={handleReact}
           onClose={() => { setSelectedPost(null); refreshPollSummaries() }}
           onEdit={p => { setSelectedPost(null); setEditPost(p) }}

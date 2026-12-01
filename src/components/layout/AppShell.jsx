@@ -70,6 +70,9 @@ export default function AppShell({ children }) {
             <Link to="/" className="font-display text-xl font-semibold text-white">
               Vintage <span className="text-gold-400">@</span> Hamilton
             </Link>
+            <span className="hidden sm:inline text-xs text-white/60" title="Portal version (build time)">
+              {import.meta.env.VITE_APP_VERSION}
+            </span>
           </div>
 
           {/* Right: text size toggle + user + sign out */}
