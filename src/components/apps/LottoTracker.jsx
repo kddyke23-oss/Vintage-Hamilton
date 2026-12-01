@@ -685,6 +685,7 @@ function MField({ label, children }) {
 function DrawsTab({ members, draws, periods, isAdmin, onSaveDraw, numberHistory }) {
   const [expanded, setExpanded]     = useState(null);
   const [showAddDraw, setShowAddDraw] = useState(false);
+  const [editingDraw, setEditingDraw] = useState(null);
   const [filterPeriod, setFilterPeriod] = useState("all");
 
   const sortedDraws = [...draws].sort((a, b) => b.draw_date.localeCompare(a.draw_date));
@@ -747,6 +748,14 @@ function DrawsTab({ members, draws, periods, isAdmin, onSaveDraw, numberHistory 
                     {fmtMoney(dr.prize)}
                   </span>
                 )}
+                {isAdmin && !pending && (
+                  <button
+                    onClick={e => { e.stopPropagation(); setEditingDraw(dr); }}
+                    title="Edit this draw"
+                    style={{ ...s.btnIcon, padding: "0.25rem 0.55rem", gap: "0.3rem", fontSize: "0.75rem", color: "var(--color-primary)", marginLeft: dr.prize > 0 ? 0 : "auto" }}>
+                    <Ic path={ICONS.edit} size={12} /> Edit
+                  </button>
+                )}
                 {!pending && <Ic path={isExpanded ? ICONS.chevU : ICONS.chevD} size={14} />}
               </div>
 
@@ -781,6 +790,76 @@ function DrawsTab({ members, draws, periods, isAdmin, onSaveDraw, numberHistory 
           onClose={() => setShowAddDraw(false)}
         />
       )}
+
+      {editingDraw && (
+        <EditDrawModal
+          draw={editingDraw}
+          onSave={async (d) => { await onSaveDraw(d); setEditingDraw(null); }}
+          onClose={() => setEditingDraw(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+// ─── Edit Draw Modal ───────────────────────────────────────────────────────────
+// Corrects numbers / prize on an already-saved draw. Winnings per member are
+// always recalculated from the draw prizes, so no separate redistribution step.
+function EditDrawModal({ draw, onSave, onClose }) {
+  const [form, setForm] = useState({
+    winning: (draw.winning || []).join(", "),
+    pb: String(draw.powerball ?? ""),
+    prize: draw.prize ? String(draw.prize) : "",
+  });
+  const [saving, setSaving] = useState(false);
+
+  const handleSave = async () => {
+    const winning = form.winning.split(/[\s,]+/).filter(Boolean).map(Number);
+    const pb = parseInt(form.pb);
+    const prize = parseFloat(form.prize || 0);
+    if (winning.length !== 5 || winning.some(n => !(n >= 1 && n <= 69)) || new Set(winning).size !== 5) {
+      alert("Enter exactly 5 different winning numbers between 1 and 69."); return;
+    }
+    if (!(pb >= 1 && pb <= 26)) { alert("Powerball must be between 1 and 26."); return; }
+    if (isNaN(prize) || prize < 0) { alert("Prize must be 0 or more."); return; }
+    setSaving(true);
+    await onSave({ draw_id: draw.id, winning, powerball: pb, prize, is_pending: false });
+    setSaving(false);
+  };
+
+  return (
+    <div style={s.overlay} onClick={onClose}>
+      <div style={s.modal} onClick={e => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1.5rem 2rem 1rem", flexShrink: 0 }}>
+          <h3 style={{ fontFamily: "var(--font-display)", color: "var(--color-primary)", fontSize: "1.25rem", margin: 0 }}>
+            Edit Draw #{draw.draw_num} ({fmtS(draw.draw_date)})
+          </h3>
+          <button onClick={onClose} style={s.btnIcon}><Ic path={ICONS.x} size={14} /></button>
+        </div>
+        <div style={{ overflowY: "auto", padding: "0 2rem", flex: 1 }}>
+          <MField label="Winning Numbers (5 numbers, 1–69)">
+            <input value={form.winning} onChange={e => setForm(f => ({ ...f, winning: e.target.value }))}
+              style={{ ...s.input, width: "100%" }} />
+          </MField>
+          <MField label="Powerball (1–26)">
+            <input type="number" value={form.pb} onChange={e => setForm(f => ({ ...f, pb: e.target.value }))}
+              style={{ ...s.input, width: "100%" }} min={1} max={26} />
+          </MField>
+          <MField label="Prize Won ($)">
+            <input type="number" value={form.prize} onChange={e => setForm(f => ({ ...f, prize: e.target.value }))}
+              style={{ ...s.input, width: "100%" }} placeholder="e.g. 4.00" step="0.01" min="0" />
+          </MField>
+          <div style={{ fontSize: "0.8rem", color: "#6b7280", marginBottom: "1rem" }}>
+            Each member's share is recalculated automatically from the prize — nothing else to update.
+          </div>
+        </div>
+        <div style={{ display: "flex", gap: "0.5rem", padding: "1rem 2rem 1.5rem", flexShrink: 0, borderTop: "1px solid #f0f0f0" }}>
+          <button onClick={handleSave} disabled={saving} style={{ ...s.btnPrimary, flex: 1, justifyContent: "center" }}>
+            {saving ? "Saving…" : "Save Changes"}
+          </button>
+          <button onClick={onClose} style={{ ...s.btnSec, flex: 1, justifyContent: "center" }}>Cancel</button>
+        </div>
+      </div>
     </div>
   );
 }
