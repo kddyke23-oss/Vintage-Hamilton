@@ -859,6 +859,9 @@ function LedgerTab({ entries, categories, categoryMap, profileMap, isBudgetAdmin
             )}
           </table>
         </div>
+        <p className="px-4 py-3 text-xs text-brand-500 border-t border-brand-100">
+          All reimbursements reflect applicable taxes from the receipt.
+        </p>
       </div>
     </div>
   );
