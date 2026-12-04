@@ -56,6 +56,18 @@ const effectiveFY = (entry, fyStart) => {
   return m < fyStart ? y - 1 : y;
 };
 
+// ─── Receipts ─────────────────────────────────────────────────────────────────
+// An entry can have several receipts, stored as a list of { url, filename } in
+// budget_entries.receipts. Older entries only have the single receipt_url /
+// receipt_filename columns, so fall back to those when the list is empty.
+const MAX_RECEIPTS = 10;
+function getReceipts(entry) {
+  if (!entry) return [];
+  if (Array.isArray(entry.receipts) && entry.receipts.length > 0) return entry.receipts;
+  if (entry.receipt_url) return [{ url: entry.receipt_url, filename: entry.receipt_filename || "Receipt" }];
+  return [];
+}
+
 // ─── Tab Definitions ──────────────────────────────────────────────────────────
 const TABS = [
   { id: "ledger",  label: "Ledger",           icon: ICONS.ledger },
@@ -256,7 +268,8 @@ function EntryModal({ entry, categories, myResidentId, onSave, onClose, settings
     paid_to:     entry?.paid_to || "",
     fiscal_year_override: entry?.fiscal_year_override != null ? String(entry.fiscal_year_override) : "",
   });
-  const [receiptFile, setReceiptFile] = useState(null);
+  const [existingReceipts, setExistingReceipts] = useState(() => getReceipts(entry));
+  const [newReceiptFiles, setNewReceiptFiles] = useState([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
@@ -301,11 +314,14 @@ function EntryModal({ entry, categories, myResidentId, onSave, onClose, settings
       return setError(`Fiscal year ${effFY} has been reconciled and is locked. Reopen it from the Summary tab before saving here.`);
     }
 
-    // Validate receipt file if provided
-    if (receiptFile) {
-      const allowed = ["image/jpeg", "image/png", "application/pdf"];
-      if (!allowed.includes(receiptFile.type)) return setError("Receipt must be JPEG, PNG, or PDF.");
-      if (receiptFile.size > 5 * 1024 * 1024) return setError("Receipt must be under 5 MB.");
+    // Validate receipt files if provided
+    const allowedTypes = ["image/jpeg", "image/png", "application/pdf"];
+    for (const rf of newReceiptFiles) {
+      if (!allowedTypes.includes(rf.type)) return setError(`${rf.name}: receipts must be JPEG, PNG, or PDF.`);
+      if (rf.size > 5 * 1024 * 1024) return setError(`${rf.name}: each receipt must be under 5 MB.`);
+    }
+    if (existingReceipts.length + newReceiptFiles.length > MAX_RECEIPTS) {
+      return setError(`An entry can have at most ${MAX_RECEIPTS} receipts.`);
     }
 
     setSaving(true);
@@ -341,22 +357,37 @@ function EntryModal({ entry, categories, myResidentId, onSave, onClose, settings
         savedId = inserted.id;
       }
 
-      // Upload receipt if provided
-      if (receiptFile && savedId) {
-        const ext = receiptFile.name.split(".").pop();
-        const storagePath = `${savedId}/${Date.now()}.${ext}`;
-        const { error: upErr } = await supabase.storage
-          .from("budget-receipts")
-          .upload(storagePath, receiptFile, { contentType: receiptFile.type, upsert: true });
-        if (upErr) throw upErr;
+      // Upload any new receipts, then save the full list (kept + new)
+      const receiptsChanged =
+        newReceiptFiles.length > 0 || existingReceipts.length !== getReceipts(entry).length;
+      if (receiptsChanged && savedId) {
+        const finalReceipts = [...existingReceipts];
+        for (let i = 0; i < newReceiptFiles.length; i++) {
+          const rf = newReceiptFiles[i];
+          const ext = rf.name.split(".").pop();
+          const storagePath = `${savedId}/${Date.now()}-${i}.${ext}`;
+          const { error: upErr } = await supabase.storage
+            .from("budget-receipts")
+            .upload(storagePath, rf, { contentType: rf.type, upsert: true });
+          if (upErr) throw upErr;
 
-        const { data: urlData } = supabase.storage
-          .from("budget-receipts")
-          .getPublicUrl(storagePath);
+          const { data: urlData } = supabase.storage
+            .from("budget-receipts")
+            .getPublicUrl(storagePath);
 
-        await supabase.from("budget_entries")
-          .update({ receipt_url: urlData.publicUrl, receipt_filename: receiptFile.name })
+          finalReceipts.push({ url: urlData.publicUrl, filename: rf.name });
+        }
+
+        // The legacy single-receipt columns mirror the first receipt so
+        // anything still reading them keeps working.
+        const { error: rcErr } = await supabase.from("budget_entries")
+          .update({
+            receipts: finalReceipts,
+            receipt_url: finalReceipts[0]?.url || null,
+            receipt_filename: finalReceipts[0]?.filename || null,
+          })
           .eq("id", savedId);
+        if (rcErr) throw rcErr;
       }
 
       onSave();
@@ -498,30 +529,52 @@ function EntryModal({ entry, categories, myResidentId, onSave, onClose, settings
             />
           </div>
 
-          {/* Receipt (optional) */}
+          {/* Receipts (optional, multiple) */}
           <div>
             <label className="block text-xs font-semibold text-brand-600 mb-1.5">
-              Receipt <span className="font-normal text-brand-400">(optional, JPEG/PNG/PDF, max 5 MB)</span>
+              Receipts <span className="font-normal text-brand-400">(optional, JPEG/PNG/PDF, max 5 MB each, up to {MAX_RECEIPTS})</span>
             </label>
-            {entry?.receipt_url && !receiptFile && (
-              <div className="flex items-center gap-2 mb-2 text-xs text-brand-500">
+            {existingReceipts.map((r, i) => (
+              <div key={r.url + i} className="flex items-center gap-2 mb-1.5 text-xs text-brand-500">
                 <Ic path={ICONS.receipt} size={14} />
-                <a href={entry.receipt_url} target="_blank" rel="noopener noreferrer" className="underline hover:text-brand-700">
-                  {entry.receipt_filename || "View current receipt"}
+                <a href={r.url} target="_blank" rel="noopener noreferrer" className="underline hover:text-brand-700 truncate">
+                  {r.filename || "View receipt"}
                 </a>
+                <button
+                  type="button"
+                  onClick={() => setExistingReceipts(list => list.filter((_, j) => j !== i))}
+                  className="ml-auto text-red-600 hover:text-red-800 shrink-0"
+                  title="Remove this receipt from the entry"
+                >
+                  Remove
+                </button>
               </div>
-            )}
+            ))}
+            {newReceiptFiles.map((rf, i) => (
+              <div key={rf.name + i} className="flex items-center gap-2 mb-1.5 text-xs text-brand-400">
+                <Ic path={ICONS.receipt} size={14} />
+                <span className="truncate">{rf.name} ({(rf.size / 1024).toFixed(0)} KB) — will upload on save</span>
+                <button
+                  type="button"
+                  onClick={() => setNewReceiptFiles(list => list.filter((_, j) => j !== i))}
+                  className="ml-auto text-red-600 hover:text-red-800 shrink-0"
+                >
+                  Remove
+                </button>
+              </div>
+            ))}
             <input
               type="file"
+              multiple
               accept=".jpg,.jpeg,.png,.pdf"
-              onChange={e => setReceiptFile(e.target.files?.[0] || null)}
+              onChange={e => {
+                const picked = Array.from(e.target.files || []);
+                if (picked.length) setNewReceiptFiles(list => [...list, ...picked]);
+                e.target.value = "";
+              }}
               className="w-full text-sm text-brand-600 file:mr-3 file:py-1.5 file:px-3 file:border-0 file:rounded-lg file:text-xs file:font-medium file:bg-brand-100 file:text-brand-700 hover:file:bg-brand-200 file:cursor-pointer"
             />
-            {receiptFile && (
-              <p className="text-xs text-brand-400 mt-1">
-                {receiptFile.name} ({(receiptFile.size / 1024).toFixed(0)} KB)
-              </p>
-            )}
+            <p className="text-xs text-brand-400 mt-1">You can pick several files at once, or add more one at a time.</p>
           </div>
 
           {/* Error */}
@@ -791,12 +844,13 @@ function LedgerTab({ entries, categories, categoryMap, profileMap, isBudgetAdmin
                     <td className="px-4 py-3 text-brand-800">
                       <div className="flex items-center gap-2">
                         {e.description}
-                        {e.receipt_url && (
-                          <a href={e.receipt_url} target="_blank" rel="noopener noreferrer"
-                            className="text-brand-400 hover:text-brand-600" title="View receipt">
+                        {getReceipts(e).map((r, i, all) => (
+                          <a key={r.url + i} href={r.url} target="_blank" rel="noopener noreferrer"
+                            className="text-brand-400 hover:text-brand-600"
+                            title={all.length > 1 ? `Receipt ${i + 1} of ${all.length}: ${r.filename || ""}` : "View receipt"}>
                             <Ic path={ICONS.receipt} size={14} />
                           </a>
-                        )}
+                        ))}
                       </div>
                     </td>
                     <td className="px-4 py-3 text-brand-500 text-sm">{e.paid_to || "\u2014"}</td>
